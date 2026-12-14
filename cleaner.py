@@ -1,1101 +1,1231 @@
+import json
 import os
 import sys
-import json
-import time
-import shutil
-import getpass
+import tempfile
 import threading
-import logging
-import re
-from datetime import timedelta
+import time
+from datetime import datetime
+
+from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QLineEdit, QTreeWidget, QTreeWidgetItem,
-    QMessageBox, QSplitter, QProgressBar, QDialog, QListWidget, QListWidgetItem,
-    QHeaderView, QCheckBox, QFrame, QInputDialog
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QProgressBar,
+    QTabWidget,
+    QSpinBox,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal, QObject, QEvent
-from PyQt6.QtGui import QIcon, QFont, QColor, QPalette
+from PyQt6.QtCore import QUrl
 
-# === КОНФИГУРАЦИЯ & НАСТРОЙКИ ===
-CACHE_FILE = os.path.join(os.path.dirname(__file__), "cleaner_cache.json")
-DAYS_OLD = 60
-CACHE_MAX_AGE = 7 * 86400  # 7 дней
-SCAN_ROOT = 'C:\\' if sys.platform.startswith('win') else os.path.expanduser('~')
+from cleaner_core import (
+    Candidate,
+    CleanupResult,
+    ScanReport,
+    default_roots,
+    list_installed_programs,
+    move_to_trash,
+    scan_roots,
+    system_drive_root,
+)
 
-# Системные пути, которые всегда исключаются для безопасности.
-# Минимальный список для сканирования C:\
-SYSTEM_PATHS = [
-    r'C:\Windows',
-    r'C:\System Volume Information',
-    r'C:\Program Files',
-    r'C:\Program Files (x86)',
-    r'C:\ProgramData',
-    r'C:\$Recycle.Bin'
-] if sys.platform.startswith('win') else [
-    '/bin','/etc','/usr','/lib','/lib64','/boot','/dev','/proc','/sys','/var','/opt','/root','/sbin'
-]
 
-# Ключевые слова для быстрого поиска мусорных папок с присвоением категории
-TEMP_KEYWORDS = {
-    'cache': '[Кэш]',
-    '.cache': '[Кэш]',
-    'temp': '[Временные]',
-    'tmp': '[Временные]',
-    'log': '[Логи]',
-    'logs': '[Логи]',
-    'roaming': '[Roaming]',
-    'local': '[Local]',
-    'locallow': '[LocalLow]',
-    'site-packages': '[Python Кэш]',
-    '__pycache__': '[Python Кэш]',
-    '.npm': '[NPM Кэш]',
-    'vendor': '[Вендор]', # Общая категория для временных библиотек
-    '.venv': '[Вирт. Среда]',
-    'venv': '[Вирт. Среда]',
+APP_STYLE = """
+QMainWindow { background: #10161c; }
+QWidget { color: #e9e7e1; font-family: "Segoe UI"; font-size: 10pt; }
+QLabel { background: transparent; }
+QLabel#Title { color: #f3f0e9; font-size: 22pt; font-weight: 650; }
+QLabel#Subtitle, QLabel#Muted { color: #a4aaa8; }
+QLabel#SectionTitle { color: #f3f0e9; font-size: 12pt; font-weight: 600; }
+QLabel#MetricValue { color: #f3f0e9; font-size: 17pt; font-weight: 650; }
+QLabel#MetricLabel { color: #a4aaa8; font-size: 9pt; }
+QFrame#Card { background: #171f25; border: 1px solid #293238; border-radius: 9px; }
+QFrame#Hero { background: #1b2926; border: 1px solid #33413b; border-radius: 10px; }
+QPushButton, QToolButton {
+  background: #232d33; color: #e9e7e1; border: 1px solid #39464b;
+  border-radius: 6px; padding: 8px 12px;
 }
-
-# Расширения для быстрого поиска мусорных файлов
-TRASH_EXT = {
-    '.log', '.tmp', '.temp', '.bak', '.old', '.cache', '.junk',
-    '.dmp', '.err', '.dump', '.swp', '.obj', '.o', '.pyc', '.class'
+QPushButton:hover, QToolButton:hover { background: #2c393c; }
+QPushButton:disabled { color: #727d7b; background: #20272b; border-color: #30383a; }
+QPushButton#Primary { background: #8caa91; color: #102017; border: 0; font-weight: 650; }
+QPushButton#Primary:hover { background: #a1bba4; }
+QPushButton#Danger { background: #74494a; color: #fff3ec; border: 0; font-weight: 600; }
+QPushButton#Danger:hover { background: #895657; }
+QLineEdit, QSpinBox, QListWidget, QTreeWidget {
+  background: #11181d; border: 1px solid #364247; border-radius: 5px;
+  padding: 7px; color: #e9e7e1; selection-background-color: #526a5b;
 }
-
-# === СТИЛЬ & ЦВЕТОВАЯ СХЕМА (MODERN DARK MODE) ===
-STYLE_SHEET = """
-    QMainWindow { background-color: #1f2833; }
-    QWidget { background-color: #1f2833; color: #f2f2f2; font-family: Inter; }
-    QLabel#TitleLabel { color: #66fcf1; font-size: 24pt; font-weight: bold; }
-    QLabel { font-size: 10pt; }
-
-    QTreeWidget {
-        background-color: #2c3846;
-        color: #f2f2f2;
-        border: 1px solid #4a5a6b;
-        selection-background-color: #0b7c7c;
-        selection-color: #ffffff;
-        padding: 5px;
-        font-size: 10pt;
-        border-radius: 6px;
-    }
-    QHeaderView::section {
-        background-color: #3e4a59;
-        color: #66fcf1;
-        padding: 8px;
-        border: 1px solid #4a5a6b;
-        font-weight: bold;
-    }
-
-    QPushButton {
-        background-color: #45a29e;
-        color: #ffffff;
-        border-radius: 8px;
-        padding: 10px 15px;
-        font-weight: bold;
-        font-size: 10pt;
-        border: none;
-    }
-    QPushButton:hover {
-        background-color: #5ab6b2;
-    }
-    QPushButton#StopButton { background-color: #c53c3c; }
-    QPushButton#StopButton:hover { background-color: #e54b4b; }
-    QPushButton#DeleteButton { background-color: #a31c1c; }
-    QPushButton#DeleteButton:hover { background-color: #c92222; }
-    QPushButton#PreviewButton { background-color: #1f78c1; }
-    QPushButton#PreviewButton:hover { background-color: #2b8ce8; }
-
-    QLineEdit, QComboBox {
-        background-color: #344354;
-        color: #f2f2f2;
-        border: 1px solid #4a5a6b;
-        padding: 6px;
-        border-radius: 4px;
-    }
-    QProgressBar {
-        border: 1px solid #4a5a6b;
-        border-radius: 5px;
-        text-align: center;
-        background-color: #344354;
-    }
-    QProgressBar::chunk {
-        background-color: #66fcf1;
-    }
+QTreeWidget { padding: 2px; alternate-background-color: #192126; }
+QHeaderView::section {
+  background: #1b2429; color: #b7beb8; border: 0;
+  border-bottom: 1px solid #364247; padding: 9px; font-weight: 600;
+}
+QTreeWidget::item { padding: 7px 3px; }
+QTreeWidget::item:selected { background: #35473e; }
+QCheckBox { spacing: 7px; }
+QTabWidget::pane { border: 0; border-top: 1px solid #293238; }
+QTabBar::tab {
+  color: #a4aaa8; padding: 11px 16px; margin-right: 4px;
+  border-bottom: 2px solid transparent;
+}
+QTabBar::tab:selected { color: #dce8dc; border-bottom-color: #8caa91; }
+QProgressBar { background: #20292e; border: 0; border-radius: 3px; height: 6px; }
+QProgressBar::chunk { background: #8caa91; border-radius: 3px; }
 """
 
-# === УТИЛИТЫ ===
 
-def human(size):
-    """Преобразование байтов в читаемый формат (GB, MB, KB и т.д.)"""
-    # Используем KiB/MiB/GiB для совместимости со скриншотами
-    for unit in ['B', 'KiB', 'MiB', 'GiB', 'TiB']:
-        if abs(size) < 1024:
-            # Используем rjust для выравнивания, если необходимо, но для простоты убираем
-            return f"{size:,.1f} {unit}".replace(',', ' ')
-        size /= 1024
-    return f"{size:,.1f} PiB".replace(',', ' ')
-
-def size_to_bytes(human_size_str):
-    """
-    Преобразование читаемого формата (например, "1.2 GiB") обратно в байты для сортировки.
-    Улучшено для надежного парсинга.
-    """
-    if not isinstance(human_size_str, str):
-        return 0
-    
-    human_size_str = human_size_str.strip().replace(',', '.')
-    
-    # Регулярное выражение для поиска числа и единиц (например, 1.2, GiB)
-    match = re.match(r"(\d+(\.\d+)?)\s*([KMGTPE]i?B)", human_size_str, re.IGNORECASE)
-    
-    if not match:
-        # Проверка на просто "B" (например, "820.0 B")
-        if human_size_str.endswith('B') and len(human_size_str.split()) == 2:
-            try:
-                size_str, _ = human_size_str.split()
-                return int(float(size_str))
-            except:
-                return 0
-        return 0
-        
-    size = float(match.group(1))
-    unit_str = match.group(3).upper().replace('IB', '').replace('B', '') # MIB -> M, GB -> G
-
-    units = {'K': 1024, 'M': 1024**2, 'G': 1024**3, 'T': 1024**4, 'P': 1024**5}
-    
-    multiplier = units.get(unit_str, 1)
-    
-    return int(size * multiplier)
+def human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(value) < 1024:
+            return f"{value:,.1f} {unit}".replace(",", " ")
+        value /= 1024
+    return f"{value:,.1f} PiB".replace(",", " ")
 
 
-def load_cache():
-    """Загрузка данных из кэша"""
-    if not os.path.exists(CACHE_FILE):
-        return {}
-    try:
-        with open(CACHE_FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+class ScanWorker(QObject):
+    progress = pyqtSignal(str)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
 
-        found_items = {}
-        now = time.time()
-
-        for path, info in data.items():
-            last_scan = info.get('last_scan', 0)
-            # Проверка актуальности кэша и существования файла
-            if now - last_scan <= CACHE_MAX_AGE and os.path.exists(path):
-                found_items[path] = info
-
-        logging.info(f"Кэш загружен: {len(found_items)} элементов")
-        return found_items
-    except Exception as e:
-        logging.error(f"Ошибка загрузки кэша: {e}")
-        return {}
-
-def save_cache(items):
-    """Сохранение данных в кэш"""
-    try:
-        cache_data = {}
-        current_time = time.time()
-        for path, info in items.items():
-            cache_data[path] = {
-                'type': info['type'],
-                'size': info['size'],
-                'count': info.get('count', 1),
-                'category': info.get('category', 'Неизвестно'),
-                'last_scan': current_time
-            }
-        with open(CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cache_data, f, ensure_ascii=False, indent=2)
-        logging.info("Кэш сохранён")
-    except Exception as e:
-        logging.error(f"Ошибка сохранения кэша: {e}")
-
-def is_system_or_skip(path):
-    """Проверка пути на принадлежность к системным или исключенным"""
-    try:
-        abs_path = os.path.normcase(os.path.abspath(path))
-    except:
-        return True # Недоступный путь
-
-    return any(abs_path.startswith(os.path.normcase(os.path.abspath(s))) for s in SYSTEM_PATHS)
-
-# === ЛОГИКА СКАНИРОВАНИЯ (Рабочий поток) ===
-
-class Scanner(QObject):
-    """Рабочий объект для выполнения сканирования в отдельном потоке."""
-
-    # Сигналы для связи с GUI
-    progress_update = pyqtSignal(str)
-    scan_complete = pyqtSignal(dict)
-
-    def __init__(self, days_old):
+    def __init__(
+        self, roots, old_age_days, include_extensions,
+        include_large_files, large_age_days, large_size_mb, include_virtualenvs, venv_age_days,
+        surface_scan, cancel_event,
+    ):
         super().__init__()
-        self.days_old = days_old
-        self.stop_event = threading.Event()
+        self.roots = roots
+        self.old_age_days = old_age_days
+        self.include_extensions = include_extensions
+        self.include_large_files = include_large_files
+        self.large_age_days = large_age_days
+        self.large_size_mb = large_size_mb
+        self.include_virtualenvs = include_virtualenvs
+        self.venv_age_days = venv_age_days
+        self.surface_scan = surface_scan
+        self.cancel_event = cancel_event
 
-    def stop(self):
-        """Установка флага остановки."""
-        self.stop_event.set()
+    def run(self):
+        try:
+            report = scan_roots(
+                self.roots,
+                old_age_days=self.old_age_days,
+                cancel_event=self.cancel_event,
+                progress=self.progress.emit,
+                include_review_extensions=self.include_extensions,
+                include_large_files=self.include_large_files,
+                large_file_age_days=self.large_age_days,
+                large_file_min_bytes=self.large_size_mb * 1024 * 1024,
+                include_virtualenvs=self.include_virtualenvs,
+                venv_age_days=self.venv_age_days,
+                surface_scan=self.surface_scan,
+            )
+            self.completed.emit(report)
+        except Exception as error:
+            self.failed.emit(str(error))
 
-    def run_scan(self):
-        """Основной метод запуска сканирования."""
-        self.stop_event.clear()
-        all_found_items = {}
 
-        # --- ФАЗА 1: Быстрое системное сканирование мусора (C:\) ---
-        self.progress_update.emit("Фаза 1/2: Быстрое сканирование мусора (C:\\)...")
-        trash_results = self.quick_trash_scan(SCAN_ROOT)
-        all_found_items.update(trash_results)
+class ProgramsWorker(QObject):
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
 
-        if self.stop_event.is_set():
-            self.scan_complete.emit({})
-            return
+    def run(self):
+        try:
+            self.completed.emit(list_installed_programs())
+        except Exception as error:
+            self.failed.emit(str(error))
 
-        # --- ФАЗА 2: Глубокое сканирование "старых" файлов (~Home) ---
-        self.progress_update.emit("Фаза 2/2: Глубокое сканирование старых файлов (60+ дней)...")
-        home_dir = os.path.expanduser('~')
 
-        # Интеллектуальное группирование старых файлов
-        old_proposals = self.intelligent_grouping_old_files(home_dir)
+class CleanupWorker(QObject):
+    completed = pyqtSignal(object)
+    progress = pyqtSignal(int, int, int, int, int, str)
 
-        # Обработка предложений старых файлов
-        for p in old_proposals:
-            if p not in all_found_items:
-                try:
-                    is_dir = os.path.isdir(p)
-                    size = 0
-                    count = 0
+    def __init__(self, candidates, roots, cancel_event):
+        super().__init__()
+        self.candidates = candidates
+        self.roots = roots
+        self.cancel_event = cancel_event
 
-                    if is_dir:
-                        # Пересчитываем размер и количество старых файлов внутри папки
-                        for root_dir, _, files in os.walk(p):
-                            for f in files:
-                                fp = os.path.join(root_dir, f)
-                                st = os.stat(fp)
-                                size += st.st_size
-                                if max(st.st_atime, st.st_mtime, st.st_ctime) < (time.time() - self.days_old * 86400):
-                                    count += 1
-                    else:
-                        size = os.path.getsize(p)
-                        count = 1
+    def run(self):
+        def report_progress(processed, total, result, current_path):
+            self.progress.emit(
+                processed,
+                total,
+                result.moved_bytes,
+                len(result.moved),
+                len(result.failures),
+                current_path,
+            )
 
-                    if size > 0:
-                        all_found_items[p] = {
-                            'type': 'dir' if is_dir else 'file',
-                            'size': size,
-                            'count': count,
-                            'category': "Старый Файл (60+)",
-                            'last_scan': time.time()
-                        }
-                except Exception:
-                    pass
+        self.completed.emit(move_to_trash(
+            self.candidates,
+            self.roots,
+            self.cancel_event,
+            report_progress,
+        ))
 
-        self.progress_update.emit(f"Сканирование завершено. Найдено: {len(all_found_items)} уникальных элементов.")
-        self.scan_complete.emit(all_found_items)
 
-    # === ВНУТРЕННИЕ АЛГОРИТМЫ СКАНИРОВАНИЯ ===
+class SortableProgramItem(QTreeWidgetItem):
+    def __lt__(self, other):
+        column = self.treeWidget().sortColumn()
+        left = self.data(column, Qt.ItemDataRole.UserRole)
+        right = other.data(column, Qt.ItemDataRole.UserRole)
+        if left is not None and right is not None:
+            return left < right
+        return self.text(column).casefold() < other.text(column).casefold()
 
-    def quick_trash_scan(self, root_dir):
-        """
-        Быстрое сканирование по ключевым словам и расширениям.
-        Разбивает большие папки AppData/Roaming на подпапки для лучшего контроля.
-        """
-        trash_items = {}
-
-        for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True):
-            if self.stop_event.is_set():
-                return trash_items
-
-            # 1. Проверка на системную папку
-            if is_system_or_skip(dirpath):
-                dirnames[:] = []
-                continue
-
-            dir_name = os.path.basename(dirpath).lower()
-
-            # --- Логика деления AppData/Roaming/Local ---
-            is_appdata_root = any(name in dir_name for name in ['local', 'roaming', 'locallow'])
-
-            # 2. Быстрая проверка на Папку-Мусор (по ключевым словам)
-            found_keyword = next((kw for kw in TEMP_KEYWORDS if kw in dir_name), None)
-
-            if found_keyword and dirpath != root_dir:
-                category = TEMP_KEYWORDS[found_keyword]
-                try:
-                    # Группируем как одну папку для удаления
-                    size, count = self._calculate_dir_size_and_count(dirpath)
-
-                    if size > 1024 * 1024: # Ищем папки > 1MB
-                        trash_items[dirpath] = {
-                            'type': 'trash_dir',
-                            'size': size,
-                            'count': count,
-                            'category': f"Мусор ({category})",
-                            'last_scan': time.time()
-                        }
-
-                    # Если нашли мусор, дальше по этой ветке не идем
-                    dirnames[:] = []
-                    continue
-                except Exception:
-                    dirnames[:] = []
-                    continue
-
-            # Если это папка AppData/Local или Roaming, ищем мусор в её непосредственных подпапках
-            if is_appdata_root and 'appdata' in os.path.normcase(dirpath):
-                # Начинаем сканирование каждого подкаталога как отдельного элемента
-                for dirname in list(dirnames):
-                    subdirpath = os.path.join(dirpath, dirname)
-                    if self.stop_event.is_set(): return trash_items
-
-                    try:
-                        # Ищем мусорные ключевые слова в имени подпапки
-                        if any(kw in dirname.lower() for kw in TEMP_KEYWORDS):
-                            continue # Пропустим, если она сама по себе является мусором, чтобы не дублировать
-
-                        size, count = self._calculate_dir_size_and_count(subdirpath)
-
-                        # Если подпапка большая, ищем в ней мусор по расширениям
-                        if size > 10 * 1024 * 1024: # > 10MB
-                            trash_files_in_subdir = 0
-                            for _, _, fs in os.walk(subdirpath):
-                                for f in fs:
-                                    ext = os.path.splitext(f)[1].lower()
-                                    if ext in TRASH_EXT:
-                                        trash_files_in_subdir += 1
-
-                            if trash_files_in_subdir > 0 and size > 10 * 1024 * 1024:
-                                trash_items[subdirpath] = {
-                                    'type': 'trash_dir',
-                                    'size': size,
-                                    'count': trash_files_in_subdir,
-                                    'category': "Мусор (Кэш Приложений)",
-                                    'last_scan': time.time()
-                                }
-
-                    except Exception:
-                        pass
-
-                # После сканирования подпапок, все равно продолжаем обход, чтобы поймать мусорные файлы
-
-            # 3. Поиск Мусорных Файлов (по расширению)
-            for fn in filenames:
-                ext = os.path.splitext(fn)[1].lower()
-                if ext in TRASH_EXT:
-                    fp = os.path.join(dirpath, fn)
-                    try:
-                        size = os.path.getsize(fp)
-                        if size > 0:
-                            trash_items[fp] = {
-                                'type': 'trash_file',
-                                'size': size,
-                                'count': 1,
-                                'category': "Мусор (Файл/Лог)",
-                                'last_scan': time.time()
-                            }
-                    except:
-                        pass
-
-        return trash_items
-
-    def _calculate_dir_size_and_count(self, dirpath):
-        """Быстрый подсчет размера и количества файлов в папке."""
-        total_size = 0
-        total_count = 0
-        for root, _, files in os.walk(dirpath):
-            for f in files:
-                try:
-                    fp = os.path.join(root, f)
-                    total_size += os.path.getsize(fp)
-                    total_count += 1
-                except:
-                    pass
-        return total_size, total_count
-
-    # --- АЛГОРИТМЫ СТАРЫХ ФАЙЛОВ (для Фазы 2) ---
-
-    def intelligent_grouping_old_files(self, root_dir):
-        """Интеллектуальный поиск и группировка старых файлов."""
-
-        # 1. Построение дерева с информацией о старых файлах
-        tree = self._build_old_tree(root_dir)
-        if self.stop_event.is_set():
-            return set()
-
-        # 2. Интеллектуальный мерджинг папок
-        proposals = set()
-        if root_dir in tree:
-            self._merge_recursive_old(tree[root_dir], root_dir, proposals, tree)
-        return proposals
-
-    def _build_old_tree(self, root_dir):
-        """Строит дерево каталогов, считая 'старые' файлы."""
-        tree = {}
-        threshold = time.time() - self.days_old * 86400
-
-        # Только для Home/Documents/Downloads
-        scan_folders = [root_dir]
-        if sys.platform.startswith('win'):
-            # Добавляем Documents, Downloads, Pictures
-            user = getpass.getuser()
-            doc_paths = [
-                os.path.join('C:\\Users', user, 'Documents'),
-                os.path.join('C:\\Users', user, 'Downloads'),
-                os.path.join('C:\\Users', user, 'Pictures'),
-            ]
-            for p in doc_paths:
-                if os.path.exists(p) and p not in scan_folders:
-                    scan_folders.append(p)
-
-        for r_dir in scan_folders:
-            for dirpath, dirnames, filenames in os.walk(r_dir, topdown=False):
-                if self.stop_event.is_set(): return {}
-                if is_system_or_skip(dirpath):
-                    dirnames[:] = []
-                    continue
-
-                node = tree.setdefault(dirpath, {
-                    'old_files': [], 'all_files': [], 'old_size': 0, 'real_size': 0,
-                    'subdirs': {}, 'total_old_count': 0, 'total_real_size': 0
-                })
-
-                for fn in filenames:
-                    fp = os.path.join(dirpath, fn)
-                    try:
-                        st = os.stat(fp)
-                        node['all_files'].append(fp)
-                        node['real_size'] += st.st_size
-                        if max(st.st_atime, st.st_mtime, st.st_ctime) < threshold:
-                            node['old_files'].append(fp)
-                            node['old_size'] += st.st_size
-                    except:
-                        pass
-
-                for subdir in list(dirnames):
-                    subpath = os.path.join(dirpath, subdir)
-                    if subpath in tree:
-                        subnode = tree[subpath]
-                        node['subdirs'][subdir] = subnode
-                        node['total_old_count'] += subnode['total_old_count']
-                        node['total_real_size'] += subnode['total_real_size']
-
-                node['total_old_count'] += len(node['old_files'])
-                node['total_real_size'] += node['real_size']
-
-                dirnames[:] = [d for d in dirnames if not is_system_or_skip(os.path.join(dirpath, d))]
-
-        return tree
-
-    def _merge_recursive_old(self, node, path, proposals, tree=None):
-        """Рекурсивно объединяет папки с высоким содержанием старых файлов."""
-        if self.stop_event.is_set(): return 0, 0
-
-        old_count = node['total_old_count']
-        total_real_size = node['total_real_size']
-
-        # 1. Сначала рекурсивно обрабатываем подкаталоги
-        for subdir, subnode in node['subdirs'].items():
-            subpath = os.path.join(path, subdir)
-            self._merge_recursive_old(subnode, subpath, proposals, tree)
-
-        # 2. Логика объединения для текущей папки
-
-        # Процент старых файлов в текущей папке + подпапках
-        total_files = len(node['all_files']) + sum(len(tree[os.path.join(path, d)]['all_files']) for d in node['subdirs'])
-        old_ratio = old_count / total_files if total_files > 0 else 0
-
-        # Правила: Если папка содержит 80% старых файлов ИЛИ это системная папка с 60%+
-        is_temp_or_system = any(kw in path.lower() for kw in TEMP_KEYWORDS) or 'appdata' in os.path.normcase(path)
-
-        merge_threshold = 0.85 if not is_temp_or_system else 0.6
-
-        should_merge = (old_ratio >= merge_threshold and old_count > 5)
-
-        if should_merge and total_real_size > 0:
-            # Предлагаем папку целиком
-            proposals.add(path)
-        else:
-            # Если папку не объединяем, предлагаем только отдельные старые файлы в ней
-            for fp in node['old_files']:
-                try:
-                    if os.path.exists(fp) and os.path.getsize(fp) > 0:
-                        proposals.add(fp)
-                except:
-                    pass
-
-        return old_count, total_real_size
-
-# === GUI (PyQt6) ===
 
 class CleanerApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Smart File Cleaner (PyQt6)")
-        self.setGeometry(100, 100, 1500, 900)
-        self.setStyleSheet(STYLE_SHEET)
+        self.setWindowTitle("Уборка — безопасный клинер")
+        self.resize(1140, 720)
+        self.setMinimumSize(800, 560)
+        self.setStyleSheet(APP_STYLE)
 
-        self.found_items = {}
-        self.scanner_thread = None
-        self.scanner_worker = None
+        self.report: ScanReport | None = None
+        self.cleanup_result = CleanupResult()
+        self.selected_paths: set[str] = set()
+        self.scan_thread = None
+        self.scan_worker = None
+        self.cleanup_thread = None
+        self.cleanup_cancel_event = None
+        self.cleanup_started_at = 0.0
+        self.cleanup_total = 0
+        self.cancel_event = None
+        self._building_table = False
+        self.programs_thread = None
+        self.programs_worker = None
+        self.programs = []
 
-        self._setup_ui()
-        self._load_data()
+        self._build_ui()
+        self._set_roots(default_roots())
 
-    def _setup_ui(self):
-        """Настройка основного интерфейса."""
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(20, 20, 20, 20)
-        main_layout.setSpacing(15)
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(10)
 
-        # Заголовок
-        title_label = QLabel("Smart File Cleaner")
-        title_label.setObjectName("TitleLabel")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        main_layout.addWidget(title_label)
+        title = QLabel("Уборка")
+        title.setObjectName("Title")
+        subtitle = QLabel("Освободите место. Сначала разберитесь, потом решайте.")
+        subtitle.setObjectName("Subtitle")
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
 
-        # Панель управления (Кнопки + Прогресс)
-        control_frame = QFrame()
-        control_layout = QHBoxLayout(control_frame)
-        control_layout.setSpacing(15)
+        self.pages = QTabWidget()
+        layout.addWidget(self.pages, 1)
 
-        self.scan_btn = QPushButton("Начать сканирование")
-        self.scan_btn.clicked.connect(self.start_scan)
+        files_page = QWidget()
+        files_layout = QVBoxLayout(files_page)
+        files_layout.setContentsMargins(0, 14, 0, 0)
+        files_layout.setSpacing(12)
+        self.pages.addTab(files_page, "Файлы и окружения")
 
-        self.stop_btn = QPushButton("Стоп")
-        self.stop_btn.setObjectName("StopButton")
-        self.stop_btn.clicked.connect(self.stop_scan)
+        hero = QFrame()
+        hero.setObjectName("Hero")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(18, 14, 18, 14)
+        hero_copy = QVBoxLayout()
+        hero_title = QLabel("Посмотрите, что занимает место")
+        hero_title.setFont(QFont("Segoe UI", 13, QFont.Weight.DemiBold))
+        hero_description = QLabel(
+            "Ищем старые крупные файлы и Python/Conda-окружения в папке пользователя. "
+            "Ничего не будет убрано без вашего решения."
+        )
+        hero_description.setObjectName("Muted")
+        hero_description.setWordWrap(True)
+        hero_copy.addWidget(hero_title)
+        hero_copy.addWidget(hero_description)
+        hero_layout.addLayout(hero_copy, 1)
+        self.scan_btn = QPushButton("Проверить папки")
+        self.scan_btn.setObjectName("Primary")
+        self.scan_btn.setMinimumHeight(42)
+        self.scan_btn.clicked.connect(self._start_scan)
+        hero_layout.addWidget(self.scan_btn)
+        self.stop_btn = QPushButton("Остановить")
         self.stop_btn.setEnabled(False)
+        self.stop_btn.setVisible(False)
+        self.stop_btn.clicked.connect(self._stop_scan)
+        hero_layout.addWidget(self.stop_btn)
+        files_layout.addWidget(hero)
 
+        location_header = QHBoxLayout()
+        location_title = QLabel("Папки для проверки")
+        location_title.setObjectName("SectionTitle")
+        location_header.addWidget(location_title)
+        location_header.addStretch(1)
+        system_root = system_drive_root()
+        system_drive = os.path.splitdrive(system_root or "")[0] or "системный"
+        self.system_drive_btn = QPushButton(f"Весь диск {system_drive} кроме Windows")
+        self.system_drive_btn.setToolTip(
+            "Выбрать системный диск целиком. Полный обход может занять много времени; Windows будет пропущена."
+        )
+        self.system_drive_btn.clicked.connect(self._use_system_drive)
+        location_header.addWidget(self.system_drive_btn)
+        self.add_folder_btn = QPushButton("Добавить папку")
+        self.add_folder_btn.clicked.connect(self._add_folder)
+        location_header.addWidget(self.add_folder_btn)
+        self.remove_folder_btn = QPushButton("Убрать")
+        self.remove_folder_btn.clicked.connect(self._remove_folder)
+        location_header.addWidget(self.remove_folder_btn)
+        files_layout.addLayout(location_header)
+
+        location_row = QHBoxLayout()
+        self.roots_list = QListWidget()
+        self.roots_list.setMaximumHeight(64)
+        location_row.addWidget(self.roots_list, 1)
+        files_layout.addLayout(location_row)
+
+        self.surface_scan_check = QCheckBox(
+            "Быстрый просмотр: 3 уровня, максимум 25 000 записей"
+        )
+        self.surface_scan_check.setChecked(True)
+        self.surface_scan_check.setToolTip(
+            "Сканирует только верхние уровни (для Temp — ещё один уровень). "
+            "Размеры папок показываются как нижняя оценка, а виртуальные окружения "
+            "не предлагаются к удалению без полного сканирования."
+        )
+        files_layout.addWidget(self.surface_scan_check)
+
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setText("Настроить поиск")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced_toggle.toggled.connect(self._toggle_advanced)
+        files_layout.addWidget(self.advanced_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.advanced_panel = QFrame()
+        self.advanced_panel.setObjectName("Card")
+        advanced_layout = QVBoxLayout(self.advanced_panel)
+        advanced_layout.setContentsMargins(14, 12, 14, 12)
+        extension_row = QHBoxLayout()
+        self.extensions_check = QCheckBox("Старые временные файлы (.log, .tmp, .bak и похожие)")
+        self.extensions_check.setChecked(True)
+        extension_row.addWidget(self.extensions_check, 1)
+        extension_row.addWidget(QLabel("Возраст, дней"))
+        self.age_spin = QSpinBox()
+        self.age_spin.setRange(1, 3650)
+        self.age_spin.setValue(30)
+        self.age_spin.setFixedWidth(76)
+        extension_row.addWidget(self.age_spin)
+        advanced_layout.addLayout(extension_row)
+
+        self.large_check = QCheckBox("Крупные файлы")
+        self.large_check.setChecked(True)
+        self.large_age_spin = QSpinBox()
+        self.large_age_spin.setRange(1, 3650)
+        self.large_age_spin.setValue(90)
+        self.large_size_spin = QSpinBox()
+        self.large_size_spin.setRange(50, 100000)
+        self.large_size_spin.setValue(512)
+        large_row = QHBoxLayout()
+        large_row.addWidget(self.large_check, 1)
+        large_row.addWidget(QLabel("Не менялись, дней"))
+        large_row.addWidget(self.large_age_spin)
+        large_row.addWidget(QLabel("Размер от, МБ"))
+        large_row.addWidget(self.large_size_spin)
+        advanced_layout.addLayout(large_row)
+
+        self.venv_check = QCheckBox("Python virtualenv и .venv")
+        self.venv_check.setChecked(True)
+        self.venv_age_spin = QSpinBox()
+        self.venv_age_spin.setRange(1, 3650)
+        self.venv_age_spin.setValue(60)
+        venv_row = QHBoxLayout()
+        venv_row.addWidget(self.venv_check, 1)
+        venv_row.addWidget(QLabel("Без изменений, дней"))
+        venv_row.addWidget(self.venv_age_spin)
+        advanced_layout.addLayout(venv_row)
+        age_hint = QLabel(
+            "Возраст считается по времени изменения файлов, а не по факту открытия. "
+            "Temp: 7+ дней. Крупные файлы: 512 МБ и 90+ дней; окружения: 128 МБ и 60+ дней. "
+            "Отмеченное Python-окружение перемещается в корзину целиком."
+        )
+        age_hint.setObjectName("Muted")
+        age_hint.setWordWrap(True)
+        advanced_layout.addWidget(age_hint)
+        self.advanced_panel.setVisible(False)
+        files_layout.addWidget(self.advanced_panel)
+
+        status_row = QHBoxLayout()
         self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedHeight(25)
-        self.progress_bar.setVisible(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setMaximumWidth(160)
+        self.progress_bar.hide()
+        status_row.addWidget(self.progress_bar)
+        self.status_label = QLabel("Готово · выберите «Проверить папки»")
+        self.status_label.setObjectName("Muted")
+        status_row.addWidget(self.status_label, 1)
+        self.skipped_btn = QPushButton("Ошибки и пропуски")
+        self.skipped_btn.setVisible(False)
+        self.skipped_btn.clicked.connect(self._show_skipped)
+        status_row.addWidget(self.skipped_btn)
+        self.export_btn = QPushButton("Экспорт отчёта")
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self._export_report)
+        status_row.addWidget(self.export_btn)
+        files_layout.addLayout(status_row)
 
-        self.status_label = QLabel("Готов к сканированию")
-        self.status_label.setFixedWidth(300)
+        metrics = QFrame()
+        metrics.setObjectName("Card")
+        metric_layout = QHBoxLayout(metrics)
+        metric_layout.setContentsMargins(16, 10, 16, 10)
+        self.count_metric = self._metric("Найдено", "—")
+        self.size_metric = self._metric("Общий размер", "—")
+        self.selected_metric = self._metric("Выбрано", "—")
+        metric_layout.addLayout(self.count_metric[0], 1)
+        metric_layout.addLayout(self.size_metric[0], 1)
+        metric_layout.addLayout(self.selected_metric[0], 1)
+        files_layout.addWidget(metrics)
 
-        control_layout.addWidget(self.scan_btn)
-        control_layout.addWidget(self.stop_btn)
-        control_layout.addWidget(self.progress_bar)
-        control_layout.addWidget(self.status_label)
-        control_layout.setStretch(2, 1) # Прогресс-бар занимает больше места
-
-        main_layout.addWidget(control_frame)
-
-        # Фильтры и Поиск
-        filter_frame = QFrame()
-        filter_layout = QHBoxLayout(filter_frame)
-        filter_layout.setContentsMargins(0, 0, 0, 0)
-        filter_layout.setSpacing(10)
-
-        # Поиск
-        filter_layout.addWidget(QLabel("Поиск:"))
+        list_header = QHBoxLayout()
+        list_title = QLabel("Результаты")
+        list_title.setObjectName("SectionTitle")
+        list_header.addWidget(list_title)
+        list_header.addStretch(1)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Фильтрация по имени или пути...")
-        self.search_input.textChanged.connect(self.filter_tree)
-        filter_layout.addWidget(self.search_input)
+        self.search_input.setPlaceholderText("Поиск по имени или пути")
+        self.search_input.setMaximumWidth(300)
+        self.search_input.textChanged.connect(self._filter_rows)
+        list_header.addWidget(self.search_input)
+        files_layout.addLayout(list_header)
 
-        # Расширения
-        filter_layout.addWidget(QLabel("Расширения (через пробел):"))
-        self.ext_input = QLineEdit()
-        self.ext_input.setPlaceholderText(".zip .iso")
-        self.ext_input.setFixedWidth(150)
-        self.ext_input.textChanged.connect(self.filter_tree)
-        filter_layout.addWidget(self.ext_input)
-
-        # Чекбокс для мусорных расширений
-        self.trash_ext_checkbox = QCheckBox("Вкл. мусорные (.log, .tmp, etc.)")
-        self.trash_ext_checkbox.setChecked(True)
-        self.trash_ext_checkbox.stateChanged.connect(self.filter_tree)
-        filter_layout.addWidget(self.trash_ext_checkbox)
-
-        main_layout.addWidget(filter_frame)
-
-        # Таблица (TreeWidget)
         self.tree = QTreeWidget()
         self.tree.setColumnCount(5)
-        self.tree.setHeaderLabels(["Имя", "Путь", "Категория", "Размер", "Файлов"])
-        self.tree.setSortingEnabled(False) # Отключаем стандартную сортировку
+        self.tree.setHeaderLabels(["Имя", "Тип", "Путь", "Изменён", "Размер"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setColumnWidth(0, 220)
+        self.tree.setColumnWidth(1, 155)
+        self.tree.setColumnWidth(2, 450)
+        self.tree.setColumnWidth(3, 150)
+        self.tree.itemChanged.connect(self._selection_changed)
+        self.tree.hide()
+        files_layout.addWidget(self.tree, 1)
 
-        # *** ИСПОЛЬЗУЕМ РУЧНУЮ СОРТИРОВКУ ***
-        self.tree.header().sectionClicked.connect(self.on_header_clicked)
-        self.current_sort_column = 3 # Сортировка по размеру по умолчанию
-        self.current_sort_order = Qt.SortOrder.DescendingOrder
+        self.empty_state_label = QLabel("Проверим временные файлы, старые крупные данные и виртуальные окружения.")
+        self.empty_state_label.setObjectName("Muted")
+        self.empty_state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_state_label.setMinimumHeight(110)
+        self.empty_state_label.setWordWrap(True)
+        files_layout.addWidget(self.empty_state_label, 1)
 
-        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setStretchLastSection(False)
+        actions = QHBoxLayout()
+        self.select_visible_btn = QPushButton("Выбрать видимые")
+        self.select_visible_btn.clicked.connect(lambda: self._select_visible(True))
+        self.clear_selection_btn = QPushButton("Снять выбор")
+        self.clear_selection_btn.clicked.connect(lambda: self._select_visible(False))
+        actions.addWidget(self.select_visible_btn)
+        actions.addWidget(self.clear_selection_btn)
+        actions.addStretch(1)
+        self.preview_btn = QPushButton("Проверить выбранное")
+        self.preview_btn.clicked.connect(self._preview_selection)
+        actions.addWidget(self.preview_btn)
+        self.clean_btn = QPushButton("В корзину")
+        self.clean_btn.setObjectName("Danger")
+        self.clean_btn.clicked.connect(self._confirm_cleanup)
+        self.clean_btn.setEnabled(False)
+        actions.addWidget(self.clean_btn)
+        files_layout.addLayout(actions)
 
-        # Установка ширины колонок
-        self.tree.columnWidths = [300, 450, 180, 120, 80]
-        for i, width in enumerate(self.tree.columnWidths):
-            self.tree.setColumnWidth(i, width)
+        programs_page = QWidget()
+        programs_layout = QVBoxLayout(programs_page)
+        programs_layout.setContentsMargins(0, 14, 0, 0)
+        programs_layout.setSpacing(12)
+        self.pages.addTab(programs_page, "Установленные программы")
 
-        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.itemSelectionChanged.connect(self.update_selection_count)
-        self.tree.itemDoubleClicked.connect(self.toggle_item_check)
+        programs_heading = QHBoxLayout()
+        programs_copy = QVBoxLayout()
+        programs_title = QLabel("Программы на компьютере")
+        programs_title.setObjectName("SectionTitle")
+        programs_description = QLabel(
+            "Список Windows-приложений с издателем и размером, если он указан системой. "
+            "Дата последнего запуска обычно не предоставляется Windows. Удаление запускается только "
+            "через настройки Windows."
+        )
+        programs_description.setObjectName("Muted")
+        programs_description.setWordWrap(True)
+        programs_copy.addWidget(programs_title)
+        programs_copy.addWidget(programs_description)
+        programs_heading.addLayout(programs_copy, 1)
+        self.refresh_programs_btn = QPushButton("Обновить список")
+        self.refresh_programs_btn.clicked.connect(self._load_programs)
+        programs_heading.addWidget(self.refresh_programs_btn)
+        programs_layout.addLayout(programs_heading)
 
-        main_layout.addWidget(self.tree)
+        program_search_row = QHBoxLayout()
+        self.program_search = QLineEdit()
+        self.program_search.setPlaceholderText("Найти программу")
+        self.program_search.textChanged.connect(self._filter_programs)
+        program_search_row.addWidget(self.program_search, 1)
+        programs_layout.addLayout(program_search_row)
 
-        # Нижняя панель с кнопками действий и статистикой
-        action_frame = QFrame()
-        action_layout = QHBoxLayout(action_frame)
-        action_layout.setContentsMargins(0, 0, 0, 0)
+        self.programs_tree = QTreeWidget()
+        self.programs_tree.setColumnCount(5)
+        self.programs_tree.setHeaderLabels(["Программа", "Издатель", "Версия", "Установлена", "Размер"])
+        self.programs_tree.setAlternatingRowColors(True)
+        self.programs_tree.setRootIsDecorated(False)
+        self.programs_tree.setUniformRowHeights(True)
+        self.programs_tree.setSortingEnabled(True)
+        self.programs_tree.setColumnWidth(0, 360)
+        self.programs_tree.setColumnWidth(1, 230)
+        self.programs_tree.setColumnWidth(2, 150)
+        self.programs_tree.setColumnWidth(3, 135)
+        programs_layout.addWidget(self.programs_tree, 1)
 
-        self.select_all_btn = QPushButton("Выделить всё")
-        self.select_all_btn.clicked.connect(lambda: self._set_selection_state(True))
+        program_actions = QHBoxLayout()
+        self.programs_status = QLabel("Список ещё не загружен.")
+        self.programs_status.setObjectName("Muted")
+        program_actions.addWidget(self.programs_status, 1)
+        self.open_windows_apps_btn = QPushButton("Открыть удаление программ в Windows")
+        self.open_windows_apps_btn.setObjectName("Primary")
+        self.open_windows_apps_btn.clicked.connect(self._open_windows_apps)
+        program_actions.addWidget(self.open_windows_apps_btn)
+        programs_layout.addLayout(program_actions)
+        self.pages.currentChanged.connect(self._page_changed)
 
-        self.unselect_all_btn = QPushButton("Снять всё")
-        self.unselect_all_btn.clicked.connect(lambda: self._set_selection_state(False))
+    @staticmethod
+    def _metric(label, value):
+        layout = QVBoxLayout()
+        layout.setSpacing(2)
+        value_label = QLabel(value)
+        value_label.setObjectName("MetricValue")
+        description = QLabel(label)
+        description.setObjectName("MetricLabel")
+        layout.addWidget(value_label)
+        layout.addWidget(description)
+        return layout, value_label
 
-        self.preview_btn = QPushButton("Предпросмотр")
-        self.preview_btn.setObjectName("PreviewButton")
-        self.preview_btn.clicked.connect(self.show_preview_dialog)
+    def _toggle_advanced(self, expanded):
+        self.advanced_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.advanced_panel.setVisible(expanded)
 
-        self.delete_btn = QPushButton("Удалить выбранное")
-        self.delete_btn.setObjectName("DeleteButton")
-        self.delete_btn.clicked.connect(self.delete_selected_items)
-        self.delete_btn.setEnabled(False) # Изначально отключена
+    def _set_roots(self, roots):
+        self.roots_list.clear()
+        for path in roots:
+            if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(tempfile.gettempdir())):
+                label = "Временные файлы"
+            elif os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(os.path.expanduser("~"))):
+                label = "Папка пользователя"
+            elif os.path.splitdrive(path)[0] and not os.path.splitdrive(path)[1].strip("\\/"):
+                label = f"Весь диск {os.path.splitdrive(path)[0]} · Windows пропускается"
+            else:
+                label = os.path.basename(path.rstrip("\\/")) or path
+            item = QListWidgetItem(f"{label}  ·  {path}")
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.roots_list.addItem(item)
 
-        self.selection_status_label = QLabel("Выбрано: 0 | Общий размер: 0 B")
-        self.selection_status_label.setFont(QFont("Inter", 10, QFont.Weight.Bold))
-        self.selection_status_label.setMinimumWidth(300)
+    def _root_paths(self):
+        return [
+            self.roots_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.roots_list.count())
+        ]
 
-        action_layout.addWidget(self.select_all_btn)
-        action_layout.addWidget(self.unselect_all_btn)
-        action_layout.addSpacing(30)
-        action_layout.addWidget(self.preview_btn)
-        action_layout.addWidget(self.delete_btn)
-        action_layout.addStretch(1)
-        action_layout.addWidget(self.selection_status_label)
-
-        main_layout.addWidget(action_frame)
-
-    def _load_data(self):
-        """Загрузка кэша и отображение данных."""
-        self.found_items = load_cache()
-        if self.found_items:
-            self.status_label.setText(f"Загружено {len(self.found_items)} из кэша. Нажмите 'Сканировать' для обновления.")
-            self.filter_tree()
-            # При загрузке кэша сразу сортируем по размеру
-            self.on_header_clicked(self.current_sort_column)
-        else:
-            # Автоматический запуск при первом запуске
-            self.start_scan()
-
-    # === МЕТОДЫ ДЛЯ TreeWidget ===
-
-    def on_header_clicked(self, index):
-        """Обработка клика по заголовку для ручной сортировки."""
-
-        # 1. Определяем порядок сортировки
-        if self.current_sort_column == index:
-            self.current_sort_order = Qt.SortOrder.DescendingOrder if self.current_sort_order == Qt.SortOrder.AscendingOrder else Qt.SortOrder.AscendingOrder
-        else:
-            self.current_sort_column = index
-            self.current_sort_order = Qt.SortOrder.AscendingOrder
-
-        self.tree.header().setSortIndicator(index, self.current_sort_order)
-        is_desc = self.current_sort_order == Qt.SortOrder.DescendingOrder
-
-        # 2. Собираем все корневые элементы
-        items = []
-        root = self.tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            items.append(root.child(i))
-
-        # 3. Отсоединяем элементы для быстрой сортировки
-        for item in items:
-            root.takeChild(root.indexOfChild(item))
-
-        # 4. Логика сортировки
-        if index == 3: # Колонка "Размер"
-            # Кастомная сортировка по байтам
-            def sort_key(item):
-                size_str = item.text(3)
-                return size_to_bytes(size_str)
-
-            items.sort(key=sort_key, reverse=is_desc)
-
-        elif index == 4: # Колонка "Файлов"
-             # Сортировка по числу (пустые строки = 0)
-            def sort_key(item):
-                try:
-                    return int(item.text(4) or 0)
-                except ValueError:
-                    return 0
-
-            items.sort(key=sort_key, reverse=is_desc)
-
-        else: # Остальные колонки (Имя, Путь, Категория)
-            # Стандартная текстовая сортировка
-            items.sort(key=lambda item: item.text(index), reverse=is_desc)
-
-        # 5. Возвращаем отсортированные элементы обратно в QTreeWidget
-        # *** ИСПРАВЛЕНИЕ: addTopLevelItems вызывается на QTreeWidget, а не QTreeWidgetItem ***
-        self.tree.addTopLevelItems(items)
-
-
-    def filter_tree(self):
-        """Фильтрация данных в таблице по поиску и расширениям."""
-        self.tree.clear()
-        query = self.search_input.text().lower().strip()
-
-        # Фильтры расширений
-        ext_filter_str = self.ext_input.text().lower().strip()
-        custom_ext_filter = {e.strip() for e in ext_filter_str.split() if e.startswith('.')} if ext_filter_str else None
-
-        if self.trash_ext_checkbox.isChecked():
-            # Объединяем пользовательские фильтры с системным мусором
-            custom_ext_filter = (custom_ext_filter or set()) | TRASH_EXT
-
-        items_to_add = []
-
-        for orig_path, info in self.found_items.items():
-            name = os.path.basename(orig_path) or orig_path
-
-            # 1. Фильтр по поисковому запросу
-            if query and query not in name.lower() and query not in orig_path.lower():
+    def _add_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Выберите папку для сканирования")
+        if not path:
+            return
+        existing = self._root_paths()
+        normalized = os.path.normcase(os.path.realpath(path))
+        for item_path in existing:
+            existing_normalized = os.path.normcase(os.path.realpath(item_path))
+            try:
+                common = os.path.commonpath((normalized, existing_normalized))
+            except ValueError:
                 continue
+            if common == existing_normalized:
+                QMessageBox.information(
+                    self,
+                    "Папка уже включена",
+                    "Эта папка уже входит в выбранную область проверки.",
+                )
+                return
+        contained_rows = []
+        for row, item_path in reversed(list(enumerate(existing))):
+            existing_normalized = os.path.normcase(os.path.realpath(item_path))
+            try:
+                common = os.path.commonpath((normalized, existing_normalized))
+            except ValueError:
+                continue
+            if common == normalized:
+                contained_rows.append(row)
+        for row in contained_rows:
+            self.roots_list.takeItem(row)
+        item = QListWidgetItem(path)
+        item.setData(Qt.ItemDataRole.UserRole, path)
+        item.setToolTip(path)
+        self.roots_list.addItem(item)
 
-            # 2. Фильтр по расширениям (только для файлов)
-            if info['type'] == 'file' or info['type'] == 'trash_file':
-                ext = os.path.splitext(orig_path)[1].lower()
-                if custom_ext_filter and ext not in custom_ext_filter:
-                    continue
+    def _use_system_drive(self):
+        root = system_drive_root()
+        if not root:
+            QMessageBox.information(
+                self, "Системный диск недоступен",
+                "Не удалось определить корень системного диска Windows.",
+            )
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Полное сканирование системного диска",
+            f"Будет проверен весь диск {root}, включая Program Files, ProgramData и AppData. "
+            "Каталог Windows будет пропущен. Быстрый лимит отключится, поэтому проверка может "
+            "занять много времени. Текущий список папок будет заменён корнем диска. "
+            "Ничего не удаляется автоматически. Продолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._set_roots([root])
+        self.surface_scan_check.setChecked(False)
+        self.status_label.setText(
+            f"Выбран полный обход {root}; каталог Windows будет пропущен."
+        )
 
-            # Форматирование
-            sz = human(info['size'])
-            cnt = str(info['count']) if info.get('count', 0) > 0 else ''
+    def _remove_folder(self):
+        row = self.roots_list.currentRow()
+        if row >= 0:
+            self.roots_list.takeItem(row)
 
-            # Название элемента: делаем его более информативным
-            display_name = name
-            if 'Мусор' in info['category']:
-                # Для мусора используем более читаемое название папки
-                kw_match = re.search(r'\((.+?)\)', info['category'])
-                kw = kw_match.group(1) if kw_match else ''
-                display_name = f"{name} {kw}"
+    def _set_scanning(self, scanning):
+        self.scan_btn.setEnabled(not scanning)
+        self.stop_btn.setEnabled(scanning)
+        self.stop_btn.setVisible(scanning)
+        if not scanning:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setValue(0)
+        self.add_folder_btn.setEnabled(not scanning)
+        self.system_drive_btn.setEnabled(not scanning)
+        self.remove_folder_btn.setEnabled(not scanning)
+        self.age_spin.setEnabled(not scanning)
+        self.extensions_check.setEnabled(not scanning)
+        self.large_check.setEnabled(not scanning)
+        self.large_age_spin.setEnabled(not scanning)
+        self.large_size_spin.setEnabled(not scanning)
+        self.venv_check.setEnabled(not scanning)
+        self.venv_age_spin.setEnabled(not scanning)
+        self.surface_scan_check.setEnabled(not scanning)
+        self.advanced_toggle.setEnabled(not scanning)
+        self.search_input.setEnabled(not scanning)
+        self.progress_bar.setVisible(scanning)
 
-            item = QTreeWidgetItem([display_name, orig_path, info['category'], sz, cnt])
+    def _start_scan(self):
+        if self.scan_thread and self.scan_thread.isRunning():
+            return
+        roots = self._root_paths()
+        if not roots:
+            QMessageBox.information(self, "Папки не выбраны", "Добавьте хотя бы одну папку для сканирования.")
+            return
 
-            # Установка флага Checkable (выделение)
+        self.selected_paths.clear()
+        self.tree.clear()
+        self.report = None
+        self.cleanup_result = CleanupResult()
+        self.search_input.clear()
+        self.export_btn.setEnabled(False)
+        self.skipped_btn.setVisible(False)
+        self.status_label.setText("Подготовка сканирования")
+        self.empty_state_label.setText("Проверяю выбранные папки…")
+        self.empty_state_label.show()
+        self.tree.hide()
+        self.count_metric[1].setText("…")
+        self.size_metric[1].setText("…")
+        self.selected_metric[1].setText("—")
+        self._set_scanning(True)
+        self.cancel_event = threading.Event()
+        self.scan_thread = QThread(self)
+        self.scan_worker = ScanWorker(
+            roots,
+            self.age_spin.value(),
+            self.extensions_check.isChecked(),
+            self.large_check.isChecked(),
+            self.large_age_spin.value(),
+            self.large_size_spin.value(),
+            self.venv_check.isChecked(),
+            self.venv_age_spin.value(),
+            self.surface_scan_check.isChecked(),
+            self.cancel_event,
+        )
+        self.scan_worker.moveToThread(self.scan_thread)
+        self.scan_thread.started.connect(self.scan_worker.run)
+        self.scan_worker.progress.connect(self.status_label.setText)
+        self.scan_worker.completed.connect(self._scan_completed)
+        self.scan_worker.failed.connect(self._scan_failed)
+        self.scan_worker.completed.connect(self.scan_thread.quit)
+        self.scan_worker.failed.connect(self.scan_thread.quit)
+        self.scan_worker.completed.connect(self.scan_worker.deleteLater)
+        self.scan_worker.failed.connect(self.scan_worker.deleteLater)
+        self.scan_thread.finished.connect(self.scan_thread.deleteLater)
+        self.scan_thread.finished.connect(self._scan_thread_finished)
+        self.scan_thread.start()
+
+    def _stop_scan(self):
+        if self.cleanup_cancel_event:
+            self.cleanup_cancel_event.set()
+            self.stop_btn.setEnabled(False)
+            self.status_label.setText("Останавливаю перенос после текущего элемента…")
+            return
+        if self.cancel_event:
+            self.cancel_event.set()
+            self.status_label.setText("Останавливаю сканирование…")
+
+    def _scan_completed(self, report):
+        self.report = report
+        self.export_btn.setEnabled(True)
+        self._populate_table()
+        self.skipped_btn.setVisible(bool(report.skipped))
+        self._update_summary()
+        self._update_metrics()
+        if report.cancelled:
+            self.status_label.setText("Сканирование остановлено · " + self.status_label.text())
+
+    def _scan_failed(self, message):
+        self.status_label.setText("Сканирование завершилось с ошибкой.")
+        self.empty_state_label.setText("Не удалось проверить папки. Попробуйте выбрать другую папку.")
+        self.count_metric[1].setText("—")
+        self.size_metric[1].setText("—")
+        self.selected_metric[1].setText("—")
+        QMessageBox.critical(self, "Не удалось выполнить сканирование", message)
+
+    def _scan_thread_finished(self):
+        self.scan_thread = None
+        self.scan_worker = None
+        self.cancel_event = None
+        self._set_scanning(False)
+
+    def _show_skipped(self):
+        if not self.report or not self.report.skipped:
+            return
+        message = QMessageBox(self)
+        message.setWindowTitle("Пропущенные элементы")
+        message.setIcon(QMessageBox.Icon.Information)
+        message.setText(f"Пропущено или не удалось проверить: {len(self.report.skipped)}.")
+        message.setInformativeText("Недоступные и защищённые пути не включены в предложения.")
+        message.setDetailedText("\n".join(self.report.skipped))
+        message.exec()
+
+    def _populate_table(self):
+        self._building_table = True
+        self.tree.clear()
+        if not self.report:
+            self._building_table = False
+            self._filter_rows()
+            return
+        moved = set(self.cleanup_result.moved)
+        for candidate in self.report.candidates:
+            if candidate.path in moved:
+                continue
+            modified = datetime.fromtimestamp(candidate.modified_at).strftime("%d.%m.%Y")
+            if candidate.kind == "virtualenv":
+                name = os.path.basename(candidate.path.rstrip("\\/")) or candidate.path
+                kind = "Python/Conda-окружение"
+                reason = f"{candidate.count:,} файлов · {candidate.reason}".replace(",", " ")
+            elif candidate.kind == "large_old_file":
+                name = os.path.basename(candidate.path)
+                kind = "Крупный файл"
+                reason = candidate.reason
+            elif candidate.kind == "temporary":
+                name = os.path.basename(candidate.path)
+                kind = "Временный файл"
+                reason = candidate.reason
+            else:
+                name = os.path.basename(candidate.path)
+                kind = "Старый файл"
+                reason = candidate.reason
+            item = QTreeWidgetItem([
+                name,
+                kind,
+                candidate.path,
+                modified,
+                human_size(candidate.size),
+            ])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
             item.setCheckState(0, Qt.CheckState.Unchecked)
-
-            # Добавляем реальный путь в Data для быстрого доступа
-            item.setData(0, Qt.ItemDataRole.UserRole, orig_path)
-
-            items_to_add.append(item)
-
-            # Если это папка, добавляем дочерний элемент-пример
-            if info['type'] in ('dir', 'trash_dir') and info.get('count', 0) > 0:
-                sample_path = None
-                try:
-                    # Попытка найти первый файл в папке
-                    for root_dir, _, files in os.walk(orig_path):
-                        if files:
-                            sample_path = os.path.join(root_dir, files[0])
-                            break
-                        if sample_path: break
-                except:
-                    pass
-
-                if sample_path:
-                    ch_item = QTreeWidgetItem(["... (Пример содержимого)", sample_path, 'Внутри папки', '?', ''])
-                    # Дочерний элемент не должен быть чекбоксом
-                    ch_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
-                    item.addChild(ch_item)
-
-        self.tree.addTopLevelItems(items_to_add)
-
-        # После фильтрации применяем текущую сортировку
-        if self.current_sort_column != -1:
-            self.on_header_clicked(self.current_sort_column)
-
-        self.update_selection_count()
-
-    def update_selection_count(self):
-        """Обновляет статистику по выбранным элементам."""
-        total_selected = 0
-        total_size = 0
-
-        # Собираем уникальные пути, которые действительно будут удалены (только верхний уровень)
-        paths_to_delete = set()
-
-        root = self.tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            item = root.child(i)
-            # Проверяем чекбокс
-            if item.checkState(0) == Qt.CheckState.Checked:
-                path = item.data(0, Qt.ItemDataRole.UserRole)
-                if path in self.found_items:
-                    paths_to_delete.add(path)
-                    total_selected += 1
-                    total_size += self.found_items[path]['size']
-
-        self.selection_status_label.setText(f"Выбрано: {total_selected} | Общий размер: {human(total_size)}")
-        self.delete_btn.setEnabled(total_selected > 0)
-
-    def toggle_item_check(self, item, column):
-        """Обрабатывает двойной клик или нажатие на чекбокс."""
-        if item.parent() is None: # Только для корневых элементов
-            # Переключаем чекбокс при клике на любую колонку
-            new_state = Qt.CheckState.Unchecked if item.checkState(0) == Qt.CheckState.Checked else Qt.CheckState.Checked
-            item.setCheckState(0, new_state)
-            self.update_selection_count()
-
-    def _set_selection_state(self, checked):
-        """Выделяет/снимает выделение со всех корневых элементов."""
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        root = self.tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            item = root.child(i)
-            item.setCheckState(0, state)
-        self.update_selection_count()
-
-    # === МЕТОДЫ УПРАВЛЕНИЯ СКАНИРОВАНИЕМ ===
-
-    def start_scan(self):
-        """Запуск сканирования в отдельном потоке."""
-        if self.scanner_thread and self.scanner_thread.isRunning():
-            return
-
-        self.found_items.clear()
-        self.tree.clear()
-        # Сбрасываем сортировку
-        self.tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-        self.current_sort_column = -1
-
-        self.scanner_thread = QThread()
-        self.scanner_worker = Scanner(DAYS_OLD)
-        self.scanner_worker.moveToThread(self.scanner_thread)
-
-        self.scanner_thread.started.connect(self.scanner_worker.run_scan)
-        self.scanner_worker.scan_complete.connect(self.on_scan_complete)
-        self.scanner_worker.progress_update.connect(self.status_label.setText)
-        self.scanner_thread.finished.connect(self.scanner_thread.deleteLater)
-        self.scanner_worker.destroyed.connect(self.scanner_thread.quit)
-
-        self.scan_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0) # Индикатор неопределенного прогресса
-
-        self.scanner_thread.start()
-
-    def stop_scan(self):
-        """Остановка сканирования."""
-        if self.scanner_worker:
-            self.scanner_worker.stop()
-        self.status_label.setText("Остановка...")
-
-    def on_scan_complete(self, results):
-        """Обработка результатов сканирования."""
-        if self.scanner_thread:
-            self.scanner_thread.quit()
-            
-        self.scan_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.progress_bar.setVisible(False)
-
-        self.found_items = results
-        save_cache(self.found_items)
-        self.filter_tree()
-
-        if not self.found_items:
-             self.status_label.setText("Сканирование завершено. Ничего не найдено.")
-        else:
-             self.status_label.setText(f"Сканирование завершено. Найдено {len(self.found_items)}.")
-             # Сортировка по размеру после завершения сканирования
-             self.on_header_clicked(3) # Колонка 3 - Размер
-
-
-    # === МЕТОДЫ ДЕЙСТВИЙ (Удаление/Предпросмотр) ===
-
-    def show_preview_dialog(self):
-        """Показывает диалоговое окно с элементами, которые будут удалены."""
-        paths_to_delete, total_size = self._get_selected_paths()
-
-        if not paths_to_delete:
-            QMessageBox.information(self, "Предпросмотр", "Сначала выберите элементы для удаления.")
-            return
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Предпросмотр удаления")
-        dialog.setGeometry(200, 200, 800, 600)
-        dialog.setStyleSheet(STYLE_SHEET)
-
-        layout = QVBoxLayout(dialog)
-
-        label = QLabel("Следующие элементы (папки/файлы) будут удалены НАВСЕГДА:")
-        label.setFont(QFont("Inter", 10, QFont.Weight.Bold))
-        label.setStyleSheet("color: #66fcf1;")
-        layout.addWidget(label)
-
-        # Объяснение по удалению
-        explanation = QLabel(
-            "Внимание: При выборе элемента (папки) удаляется <b>именно эта папка</b> со всем ее содержимым. "
-            "Например, при удалении C:\\...\\AppData\\Local\\Temp будет удалена папка Temp и все внутри."
-        )
-        explanation.setWordWrap(True)
-        explanation.setStyleSheet("color: #f2f2f2; background-color: #4a5a6b; padding: 10px; border-radius: 6px;")
-        layout.addWidget(explanation)
-
-        list_widget = QListWidget()
-        list_widget.setStyleSheet("QListWidget { background-color: #2c3846; border: 1px solid #4a5a6b; } QListWidget::item { padding: 5px; }")
-
-        for path in paths_to_delete:
-            info = self.found_items.get(path, {})
-            size = info.get('size', 0)
-            count = info.get('count', 1)
-            item_type = 'Папка' if info.get('type', '').endswith('dir') else 'Файл'
-
-            display = f"[{human(size):<10}] [{item_type}] {path}"
-            if count > 1 and item_type == 'Папка':
-                display += f" ({count} файлов внутри)"
-
-            list_item = QListWidgetItem(display)
-            list_widget.addItem(list_item)
-
-        list_widget.addItem(QListWidgetItem(""))
-        total_item = QListWidgetItem(f"ИТОГО: {human(total_size)} ({len(paths_to_delete)} элементов)")
-        total_item.setForeground(QColor("#66fcf1"))
-        total_item.setFont(QFont("Inter", 11, QFont.Weight.Bold))
-        list_widget.addItem(total_item)
-
-        layout.addWidget(list_widget)
-
-        # Кнопки
-        button_frame = QFrame()
-        button_layout = QHBoxLayout(button_frame)
-
-        delete_btn = QPushButton("Удалить НАВСЕГДА")
-        delete_btn.setObjectName("DeleteButton")
-        delete_btn.clicked.connect(lambda: [dialog.accept(), self.delete_selected_items(confirm=False)]) # Пропускаем подтверждение
-
-        cancel_btn = QPushButton("Отмена")
-        cancel_btn.clicked.connect(dialog.reject)
-
-        button_layout.addWidget(delete_btn)
-        button_layout.addWidget(cancel_btn)
-        layout.addWidget(button_frame)
-
-        dialog.exec()
-
-    def _get_selected_paths(self):
-        """Возвращает список уникальных путей и общий размер выбранных элементов."""
-        paths_to_delete = []
-        total_size = 0
-
-        root = self.tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            item = root.child(i)
-            if item.checkState(0) == Qt.CheckState.Checked:
-                path = item.data(0, Qt.ItemDataRole.UserRole)
-                if path in self.found_items:
-                    paths_to_delete.append(path)
-                    total_size += self.found_items[path]['size']
-
-        return paths_to_delete, total_size
-
-    def delete_selected_items(self, confirm=True):
-        """Удаляет выбранные элементы с диска."""
-        paths_to_delete, total_size = self._get_selected_paths()
-
-        if not paths_to_delete:
-            QMessageBox.information(self, "Удаление", "Сначала выберите элементы.")
-            return
-
-        if confirm:
-            reply = QMessageBox.question(self, 'Подтверждение удаления',
-                f"Вы уверены, что хотите навсегда удалить {len(paths_to_delete)} элементов общим размером {human(total_size)}?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-
-            if reply == QMessageBox.StandardButton.No:
-                return
-        
-        # Если мы здесь, либо confirm=False (из предпросмотра), либо пользователь нажал Yes
-        deleted_count = 0
-        failed_paths = []
-
-        # Используем отдельный поток для удаления, чтобы UI не зависал
-        def deletion_worker():
-            nonlocal deleted_count
-            for path in paths_to_delete:
-                try:
-                    if os.path.isdir(path):
-                        shutil.rmtree(path)
-                    elif os.path.isfile(path):
-                        os.remove(path)
-                    else:
-                        # Путь мог быть удален в прошлой итерации (например, подпапка)
-                        if path in self.found_items:
-                            self.found_items.pop(path, None)
-                        continue
-
-                    # Удаляем из found_items
-                    self.found_items.pop(path, None)
-                    deleted_count += 1
-                except Exception as e:
-                    logging.error(f"Ошибка удаления {path}: {e}")
-                    failed_paths.append(path)
-
-            # Обновляем UI после завершения
-            QApplication.instance().postEvent(self, DeleteCompleteEvent(deleted_count, failed_paths))
-
-        threading.Thread(target=deletion_worker, daemon=True).start()
-
-        self.status_label.setText("Удаление...")
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0)
-        self.delete_btn.setEnabled(False)
-        self.scan_btn.setEnabled(False)
-        self.preview_btn.setEnabled(False)
-
-    def customEvent(self, event):
-        """Обрабатывает кастомное событие после завершения удаления."""
-        if event.type() == DeleteCompleteEvent.EVENT_TYPE:
-            self.progress_bar.setVisible(False)
-            self.scan_btn.setEnabled(True)
-            self.delete_btn.setEnabled(True)
-            self.preview_btn.setEnabled(True)
-            
-            if event.failed_paths:
-                self.status_label.setText(f"Удалено {event.deleted_count}. Ошибок: {len(event.failed_paths)}")
-                QMessageBox.warning(self, "Ошибка удаления",
-                    f"Не удалось удалить {len(event.failed_paths)} элементов (возможно, они заняты другим процессом):\n\n" +
-                    "\n".join(event.failed_paths[:10]) + ("\n..." if len(event.failed_paths) > 10 else "")
+            item.setData(0, Qt.ItemDataRole.UserRole, candidate.path)
+            item.setData(0, Qt.ItemDataRole.UserRole + 1, candidate)
+            item.setToolTip(0, reason)
+            item.setToolTip(1, reason)
+            item.setToolTip(2, candidate.path)
+            self.tree.addTopLevelItem(item)
+        for insight in self.report.folder_insights:
+            name = os.path.basename(insight.path.rstrip("\\/")) or insight.path
+            size = (
+                (
+                    human_size(insight.observed_bytes)
+                    if insight.complete else f"≥ {human_size(insight.observed_bytes)}"
+                )
+                if insight.observed_bytes else "Не измерено"
+            )
+            if insight.category == "environment":
+                kind = (
+                    "Python / Conda · проверено"
+                    if insight.complete else "Python / Conda · осмотреть"
                 )
             else:
-                self.status_label.setText(f"Удалено {event.deleted_count} элементов.")
-            
-            self.filter_tree() # Обновляем таблицу
+                kind = "Папка · осмотреть"
+            item = QTreeWidgetItem([
+                name,
+                kind,
+                insight.path,
+                "—",
+                size,
+            ])
+            item.setData(0, Qt.ItemDataRole.UserRole + 1, insight)
+            item.setToolTip(0, insight.reason)
+            item.setToolTip(1, insight.reason)
+            item.setToolTip(2, insight.path)
+            self.tree.addTopLevelItem(item)
+        self._building_table = False
+        self._filter_rows()
 
-class DeleteCompleteEvent(QEvent):
-    """Кастомное событие для уведомления UI о завершении удаления."""
-    EVENT_TYPE = QEvent.Type(QEvent.Type.User + 1)
+    def _filter_rows(self):
+        query = self.search_input.text().strip().casefold()
+        visible_count = 0
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            item.setHidden(bool(query) and not any(query in item.text(column).casefold() for column in range(5)))
+            if not item.isHidden():
+                visible_count += 1
+        self.tree.setVisible(visible_count > 0)
+        self.empty_state_label.setVisible(visible_count == 0)
+        if visible_count:
+            return
+        if not self.report:
+            if self.scan_thread and self.scan_thread.isRunning():
+                self.empty_state_label.setText("Проверяю выбранные папки…")
+            else:
+                self.empty_state_label.setText("Нажмите «Начать проверку», чтобы найти старые временные файлы.")
+        elif self.tree.topLevelItemCount():
+            self.empty_state_label.setText("По этому запросу ничего не найдено. Измените или очистите поиск.")
+        elif self.cleanup_result.moved:
+            self.empty_state_label.setText(
+                "Готово. Перемещённые файлы находятся в корзине и их можно восстановить."
+            )
+        else:
+            self.empty_state_label.setText(
+                "Ничего подходящего не найдено. Это нормально — в выбранных папках может не быть старого мусора."
+            )
 
-    def __init__(self, count, failed_paths):
-        super().__init__(self.EVENT_TYPE)
-        self.deleted_count = count
-        self.failed_paths = failed_paths
+    def _page_changed(self, index):
+        if self.pages.widget(index) is self.pages.widget(1):
+            self._load_programs()
 
-if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    def _load_programs(self):
+        if sys.platform != "win32":
+            self.programs_status.setText("Каталог установленных программ доступен только в Windows.")
+            self.refresh_programs_btn.setEnabled(False)
+            self.open_windows_apps_btn.setEnabled(False)
+            return
+        if self.programs_thread and self.programs_thread.isRunning():
+            return
+        self.refresh_programs_btn.setEnabled(False)
+        self.programs_status.setText("Читаю список установленных программ Windows…")
+        self.programs_thread = QThread(self)
+        self.programs_worker = ProgramsWorker()
+        self.programs_worker.moveToThread(self.programs_thread)
+        self.programs_thread.started.connect(self.programs_worker.run)
+        self.programs_worker.completed.connect(self._programs_loaded)
+        self.programs_worker.failed.connect(self._programs_failed)
+        self.programs_worker.completed.connect(self.programs_thread.quit)
+        self.programs_worker.failed.connect(self.programs_thread.quit)
+        self.programs_worker.completed.connect(self.programs_worker.deleteLater)
+        self.programs_worker.failed.connect(self.programs_worker.deleteLater)
+        self.programs_thread.finished.connect(self.programs_thread.deleteLater)
+        self.programs_thread.finished.connect(self._programs_thread_finished)
+        self.programs_thread.start()
 
+    def _programs_loaded(self, programs):
+        self.programs = programs
+        self.programs_tree.clear()
+        for program in programs:
+            install_date = program.install_date
+            if len(install_date) == 8 and install_date.isdigit():
+                install_date = f"{install_date[6:8]}.{install_date[4:6]}.{install_date[:4]}"
+            item = SortableProgramItem([
+                program.name,
+                program.publisher or "—",
+                program.version or "—",
+                install_date or "—",
+                human_size(program.size) if program.size > 0 else "Не указано",
+            ])
+            item.setData(0, Qt.ItemDataRole.UserRole, program.name.casefold())
+            item.setData(1, Qt.ItemDataRole.UserRole, (program.publisher or "").casefold())
+            item.setData(
+                2, Qt.ItemDataRole.UserRole, (program.version or "").casefold()
+            )
+            item.setData(
+                3,
+                Qt.ItemDataRole.UserRole,
+                int(program.install_date) if len(program.install_date) == 8
+                and program.install_date.isdigit() else None,
+            )
+            item.setData(4, Qt.ItemDataRole.UserRole, program.size or None)
+            item.setToolTip(0, program.install_location or program.name)
+            self.programs_tree.addTopLevelItem(item)
+        self.programs_tree.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self._filter_programs()
+        self.programs_status.setText(
+            f"Найдено программ: {len(programs)} · размер доступен не для всех записей Windows"
+        )
+
+    def _programs_failed(self, message):
+        self.programs_status.setText("Не удалось прочитать список программ.")
+        QMessageBox.warning(self, "Список программ недоступен", message)
+
+    def _programs_thread_finished(self):
+        self.programs_thread = None
+        self.programs_worker = None
+        self.refresh_programs_btn.setEnabled(True)
+
+    def _filter_programs(self):
+        query = self.program_search.text().strip().casefold()
+        for index in range(self.programs_tree.topLevelItemCount()):
+            item = self.programs_tree.topLevelItem(index)
+            item.setHidden(bool(query) and not any(
+                query in item.text(column).casefold() for column in range(self.programs_tree.columnCount())
+            ))
+
+    def _open_windows_apps(self):
+        if sys.platform != "win32":
+            QMessageBox.information(
+                self, "Недоступно", "Страница удаления приложений Windows доступна только в Windows."
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl("ms-settings:appsfeatures")):
+            QMessageBox.warning(
+                self, "Не удалось открыть настройки",
+                "Откройте Параметры Windows → Приложения → Установленные приложения.",
+            )
+
+    def _selection_changed(self, item, column):
+        if self._building_table or column != 0:
+            return
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        if item.checkState(0) == Qt.CheckState.Checked:
+            self.selected_paths.add(path)
+        else:
+            self.selected_paths.discard(path)
+        self._update_summary()
+
+    def _select_visible(self, selected):
+        if not selected:
+            self.selected_paths.clear()
+        state = Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            if (
+                isinstance(item.data(0, Qt.ItemDataRole.UserRole + 1), Candidate)
+                and ((selected and not item.isHidden()) or not selected)
+            ):
+                item.setCheckState(0, state)
+        if not selected:
+            self._update_summary()
+
+    def _selected_candidates(self):
+        if not self.report:
+            return []
+        moved = set(self.cleanup_result.moved)
+        return [
+            candidate for candidate in self.report.candidates
+            if candidate.path in self.selected_paths and candidate.path not in moved
+        ]
+
+    def _update_summary(self):
+        if not self.report:
+            self.clean_btn.setEnabled(False)
+            return
+        selected = self._selected_candidates()
+        selected_size = sum(item.size for item in selected)
+        self.selected_metric[1].setText(
+            f"{len(selected)} · {human_size(selected_size)}" if selected else "Ничего"
+        )
+        self.clean_btn.setEnabled(bool(selected) and not (self.cleanup_thread and self.cleanup_thread.isRunning()))
+
+    def _update_metrics(self):
+        if not self.report:
+            return
+        moved = set(self.cleanup_result.moved)
+        remaining = [item for item in self.report.candidates if item.path not in moved]
+        remaining_size = sum(item.size for item in remaining)
+        self.count_metric[1].setText(f"{len(remaining):,}".replace(",", " "))
+        self.size_metric[1].setText(human_size(remaining_size))
+        status = (
+            f"Проверено файлов: {self.report.scanned_files:,} · Кандидатов: "
+            f"{len(remaining):,} · Папок осмотреть: {len(self.report.folder_insights):,} · "
+            f"Окружений найдено: {self.report.detected_environment_count:,} · "
+            f"Пропущено: {len(self.report.skipped):,}"
+        ).replace(",", " ")
+        if self.report.surface_scan:
+            status += f" · быстрый режим: {self.report.scanned_entries:,} записей".replace(",", " ")
+        if self.report.scan_truncated:
+            status += " · лимит достигнут, часть не просмотрена"
+        self.status_label.setText(status)
+        self._update_summary()
+
+    def _preview_selection(self):
+        selected = self._selected_candidates()
+        if not selected:
+            QMessageBox.information(self, "Предпросмотр", "Сначала отметьте файлы в списке.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Предпросмотр — файлы для корзины")
+        dialog.resize(850, 560)
+        dialog.setStyleSheet(APP_STYLE)
+        layout = QVBoxLayout(dialog)
+        total_size = sum(item.size for item in selected)
+        intro = QLabel(
+            f"Будут обработаны только эти {len(selected)} элемента ({human_size(total_size)}). "
+            "Обычные файлы и Python/Conda-окружения отправляются в корзину после повторной проверки."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        listing = QListWidget()
+        for candidate in selected:
+            kind = (
+                "Целая папка Python/Conda-окружения"
+                if candidate.kind == "virtualenv" else "Файл"
+            )
+            listing.addItem(QListWidgetItem(
+                f"{human_size(candidate.size)}  ·  {kind} · {candidate.reason}\n{candidate.path}"
+            ))
+        layout.addWidget(listing, 1)
+        buttons = QHBoxLayout()
+        cancel = QPushButton("Вернуться")
+        cancel.clicked.connect(dialog.reject)
+        move = QPushButton("Подтвердить перенос в корзину")
+        move.setObjectName("Danger")
+        move.clicked.connect(lambda: (dialog.accept(), self._confirm_cleanup()))
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(move)
+        layout.addLayout(buttons)
+        dialog.exec()
+
+    def _confirm_cleanup(self):
+        selected = self._selected_candidates()
+        if not selected:
+            QMessageBox.information(self, "Ничего не выбрано", "Отметьте файлы, которые хотите отправить в корзину.")
+            return
+        virtualenvs = [item for item in selected if item.kind == "virtualenv"]
+        details = ""
+        if virtualenvs:
+            details = (
+                f"\n\nВ выборке есть {len(virtualenvs)} Python/Conda-окружений. "
+                "Каждая отмеченная папка окружения будет перемещена в корзину целиком; "
+                "среда и установленные в ней пакеты перестанут работать."
+            )
+        answer = QMessageBox.question(
+            self,
+            "Подтвердите перенос",
+            f"Переместить {len(selected)} выбранных элементов "
+            f"({human_size(sum(item.size for item in selected))}) в системную корзину?"
+            f"{details}\n\nИх можно будет восстановить из корзины.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.cleanup_cancel_event = threading.Event()
+        self.cleanup_started_at = time.monotonic()
+        self.cleanup_total = len(selected)
+        self.clean_btn.setEnabled(False)
+        self._set_scanning(True)
+        self.stop_btn.setText("Остановить перенос")
+        self.preview_btn.setEnabled(False)
+        self.add_folder_btn.setEnabled(False)
+        self.remove_folder_btn.setEnabled(False)
+        self.select_visible_btn.setEnabled(False)
+        self.clear_selection_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.tree.setEnabled(False)
+        self.progress_bar.setRange(0, len(selected))
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"Перенос в корзину: 0/{len(selected):,}".replace(",", " "))
+        self.cleanup_thread = QThread(self)
+        self.cleanup_worker = CleanupWorker(
+            selected,
+            self.report.roots if self.report else [],
+            self.cleanup_cancel_event,
+        )
+        self.cleanup_worker.moveToThread(self.cleanup_thread)
+        self.cleanup_thread.started.connect(self.cleanup_worker.run)
+        self.cleanup_worker.progress.connect(self._cleanup_progress)
+        self.cleanup_worker.completed.connect(self._cleanup_completed)
+        self.cleanup_worker.completed.connect(self.cleanup_thread.quit)
+        self.cleanup_worker.completed.connect(self.cleanup_worker.deleteLater)
+        self.cleanup_thread.finished.connect(self.cleanup_thread.deleteLater)
+        self.cleanup_thread.finished.connect(self._cleanup_thread_finished)
+        self.cleanup_thread.start()
+
+    def _cleanup_thread_finished(self):
+        self.cleanup_thread = None
+        self._set_scanning(False)
+        self.stop_btn.setText("Остановить")
+        self.preview_btn.setEnabled(True)
+        self.add_folder_btn.setEnabled(True)
+        self.remove_folder_btn.setEnabled(True)
+        self.select_visible_btn.setEnabled(True)
+        self.clear_selection_btn.setEnabled(True)
+        self.export_btn.setEnabled(True)
+        self.tree.setEnabled(True)
+        self.cleanup_cancel_event = None
+        self.cleanup_started_at = 0.0
+        self.cleanup_total = 0
+        self._update_summary()
+
+    def _cleanup_progress(
+        self, processed, total, moved_bytes, moved_count, failure_count, current_path
+    ):
+        self.progress_bar.setValue(processed)
+        elapsed = max(time.monotonic() - self.cleanup_started_at, 0.001)
+        rate = processed / elapsed
+        remaining = max(0, total - processed)
+        if rate > 0:
+            seconds = int(remaining / rate)
+            hours, seconds = divmod(seconds, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            eta = (
+                f"{hours} ч {minutes} мин"
+                if hours else f"{minutes} мин {seconds} с"
+                if minutes else f"{seconds} с"
+            )
+            eta_text = f" · около {eta} осталось"
+        else:
+            eta_text = " · рассчитываю время"
+        item_name = os.path.basename(current_path.rstrip("\\/")) if current_path else ""
+        status = (
+            f"В корзину: {processed:,}/{total:,} · перемещено: {moved_count:,} "
+            f"({human_size(moved_bytes)}) · ошибок: {failure_count:,} · "
+            f"{rate:,.0f} элементов/с{eta_text}"
+        ).replace(",", " ")
+        if item_name:
+            status += f" · сейчас: {item_name}"
+        self.status_label.setText(status)
+        self.status_label.setToolTip(current_path)
+        self.stop_btn.setToolTip(
+            f"Текущий элемент: {item_name}" if item_name else ""
+        )
+
+    def _cleanup_completed(self, result):
+        self.cleanup_result.moved.extend(result.moved)
+        self.cleanup_result.moved_candidates.extend(result.moved_candidates)
+        self.cleanup_result.failures.extend(result.failures)
+        self.cleanup_result.moved_bytes += result.moved_bytes
+        self.cleanup_result.processed_count += result.processed_count
+        self.cleanup_result.cancelled = self.cleanup_result.cancelled or result.cancelled
+        self.selected_paths.difference_update(result.moved)
+        moved_paths = set(result.moved)
+        self.tree.setUpdatesEnabled(False)
+        for index in range(self.tree.topLevelItemCount() - 1, -1, -1):
+            item = self.tree.topLevelItem(index)
+            if item.data(0, Qt.ItemDataRole.UserRole) in moved_paths:
+                self.tree.takeTopLevelItem(index)
+        self.tree.setUpdatesEnabled(True)
+        self._filter_rows()
+        self._update_metrics()
+        state = "остановлен" if result.cancelled else "завершён"
+        status = (
+            f"Перенос {state}: {result.processed_count:,}/{self.cleanup_total:,} · "
+            f"в корзине: {len(result.moved):,} ({human_size(result.moved_bytes)}) · "
+            f"ошибок: {len(result.failures):,}."
+        ).replace(",", " ")
+        self.status_label.setText(status)
+        if result.failures:
+            QMessageBox.warning(
+                self,
+                "Некоторые файлы не перемещены",
+                "\n".join(result.failures[:12]) + ("\n…" if len(result.failures) > 12 else ""),
+            )
+
+    def _export_report(self):
+        if not self.report:
+            QMessageBox.information(self, "Нет отчёта", "Сначала выполните сканирование.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить сводку", "cleaner-report.json", "JSON (*.json)"
+        )
+        if not path:
+            return
+        data = self.report.as_dict()
+        data["cleanup"] = {
+            "moved_count": len(self.cleanup_result.moved),
+            "moved_bytes": self.cleanup_result.moved_bytes,
+            "processed_count": self.cleanup_result.processed_count,
+            "cancelled": self.cleanup_result.cancelled,
+            "moved_to_trash": [
+                {
+                    "path": item.path,
+                    "size": item.size,
+                    "modified_at": item.modified_at,
+                    "reason": item.reason,
+                }
+                for item in self.cleanup_result.moved_candidates
+            ],
+            "failures": self.cleanup_result.failures,
+        }
+        try:
+            with open(path, "w", encoding="utf-8") as report_file:
+                json.dump(data, report_file, ensure_ascii=False, indent=2)
+        except OSError as error:
+            QMessageBox.critical(self, "Не удалось сохранить сводку", str(error))
+            return
+        self.status_label.setText(f"Сводка сохранена: {path}")
+
+    def closeEvent(self, event):
+        threads = [
+            thread for thread in (self.scan_thread, self.cleanup_thread, self.programs_thread)
+            if thread and thread.isRunning()
+        ]
+        if threads:
+            answer = QMessageBox.question(
+                self,
+                "Операция выполняется",
+                "Остановить сканирование и дождаться завершения текущей операции перед выходом?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            if self.cancel_event and self.scan_thread in threads:
+                self.cancel_event.set()
+            for thread in threads:
+                thread.wait()
+        event.accept()
+
+
+def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-
-    # Настраиваем палитру для лучшего Dark Mode
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#1f2833"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor("#f2f2f2"))
-    palette.setColor(QPalette.ColorRole.Base, QColor("#344354"))
-    palette.setColor(QPalette.ColorRole.Text, QColor("#f2f2f2"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#0b7c7c"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    app.setPalette(palette)
-
     window = CleanerApp()
     window.show()
-    sys.exit(app.exec())
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
